@@ -5,6 +5,7 @@ import android.annotation.SuppressLint;
 import android.bluetooth.BluetoothAdapter;
 import android.bluetooth.BluetoothDevice;
 import android.bluetooth.BluetoothProfile;
+import android.content.Context;
 import android.content.Intent;
 import android.content.pm.PackageManager;
 import android.media.AudioManager;
@@ -23,6 +24,16 @@ import java.util.Locale;
 import java.util.Set;
 import java.util.concurrent.atomic.AtomicBoolean;
 
+/**
+ * Trampoline activity for remotes that can only launch an activity (Button Mapper,
+ * tvQuickActions "am start").
+ *
+ * <p>It finishes inside onCreate and does the Bluetooth toggle on a background thread.
+ * Staying on screen for the toggle used to foreground this activity for seconds, which
+ * paused the playing app and blanked its video surface (Pluto TV and similar). Finishing
+ * at once lets the player keep playing; a broadcast (ACTION_ANC) avoids a screen entirely
+ * and is the better path where the mapper supports it.</p>
+ */
 @SuppressLint("MissingPermission")
 public class ToggleTransparencyActivity extends AppCompatActivity {
 
@@ -34,7 +45,8 @@ public class ToggleTransparencyActivity extends AppCompatActivity {
     private static final long WATCHDOG_MS = 12000;
     private static final long DEBOUNCE_MS = 750;
 
-    // Guards against a double press opening two RFCOMM sockets in a row.
+    // Guards against a double press opening two RFCOMM sockets in a row. Owned by the
+    // background toggle once it starts, since this activity is already gone by then.
     private static final AtomicBoolean sInFlight = new AtomicBoolean(false);
     private static long sLastFinishTime = 0;
     private static volatile long sLastRunAt = 0;
@@ -45,10 +57,12 @@ public class ToggleTransparencyActivity extends AppCompatActivity {
         return at != 0 && SystemClock.elapsedRealtime() - at < 4000;
     }
 
+    /** For the broadcast path, which restores TV volume the same way. */
+    static void markRanRecently() {
+        sLastRunAt = SystemClock.elapsedRealtime();
+    }
+
     private BluetoothManagerHelper btHelper;
-    private final Handler mainHandler = new Handler(Looper.getMainLooper());
-    private boolean isFinished = false;
-    private boolean inFlightHeld = false;
 
     @Override
     protected void onCreate(Bundle savedInstanceState) {
@@ -56,7 +70,7 @@ public class ToggleTransparencyActivity extends AppCompatActivity {
 
         // Remapped remote buttons start this activity after the TV has already handled the
         // mute press. Put the audio back before doing anything slow.
-        restoreTvVolume();
+        restoreTvVolume(this);
 
         if (!acquireGuard()) {
             Log.d(TAG, "Toggle already in flight or debounced");
@@ -66,19 +80,14 @@ public class ToggleTransparencyActivity extends AppCompatActivity {
 
         BluetoothAdapter adapter = BluetoothAdapter.getDefaultAdapter();
         if (adapter == null || !adapter.isEnabled()) {
-            Toast.makeText(this, R.string.status_bt_off, Toast.LENGTH_SHORT).show();
-            finishAndCleanUp();
+            failWithToast(R.string.status_bt_off, Toast.LENGTH_SHORT);
             return;
         }
 
         if (!hasConnectPermission()) {
-            Toast.makeText(this, R.string.noise_control_permission, Toast.LENGTH_LONG).show();
-            finishAndCleanUp();
+            failWithToast(R.string.noise_control_permission, Toast.LENGTH_LONG);
             return;
         }
-
-        // Safety timeout so the activity never lingers on screen
-        mainHandler.postDelayed(this::onWatchdog, WATCHDOG_MS);
 
         btHelper = new BluetoothManagerHelper(getApplicationContext());
 
@@ -88,17 +97,23 @@ public class ToggleTransparencyActivity extends AppCompatActivity {
 
         BluetoothDevice targetDevice = resolveTargetDevice(adapter, targetAddress, targetName);
         if (targetDevice == null) {
-            Toast.makeText(this, R.string.noise_control_no_device, Toast.LENGTH_LONG).show();
-            finishAndCleanUp();
+            failWithToast(R.string.noise_control_no_device, Toast.LENGTH_LONG);
             return;
         }
 
         // The A2DP proxy often reports "not connected" for a moment even when the headset is
         // right there, so go straight for the RFCOMM link instead of waiting on it.
-        toggleAsync(targetDevice);
+        toggleInBackground(targetDevice);
+        finish();
     }
 
-    private boolean acquireGuard() {
+    private void failWithToast(int messageRes, int length) {
+        Toast.makeText(this, messageRes, length).show();
+        releaseGuard();
+        finish();
+    }
+
+    private static boolean acquireGuard() {
         if (!sInFlight.compareAndSet(false, true)) {
             return false;
         }
@@ -106,13 +121,10 @@ public class ToggleTransparencyActivity extends AppCompatActivity {
             sInFlight.set(false);
             return false;
         }
-        inFlightHeld = true;
         return true;
     }
 
-    private void releaseGuard() {
-        if (!inFlightHeld) return;
-        inFlightHeld = false;
+    private static void releaseGuard() {
         sLastFinishTime = SystemClock.elapsedRealtime();
         sInFlight.set(false);
     }
@@ -216,8 +228,24 @@ public class ToggleTransparencyActivity extends AppCompatActivity {
         }
     }
 
-    private void toggleAsync(BluetoothDevice device) {
+    private void toggleInBackground(BluetoothDevice device) {
+        final Context appContext = getApplicationContext();
         final int ambientLevel = DevicePrefs.getAmbientLevel(this);
+        final Handler main = new Handler(Looper.getMainLooper());
+        final AtomicBoolean completed = new AtomicBoolean(false);
+
+        // The Sony session has its own connect/read timeouts, so this only frees the
+        // guard and tells the user if something still hangs past the old watchdog.
+        final Runnable watchdog = () -> {
+            if (!completed.compareAndSet(false, true)) {
+                return;
+            }
+            Log.w(TAG, "toggle timed out");
+            Toast.makeText(appContext, R.string.noise_control_timeout, Toast.LENGTH_SHORT).show();
+            restoreTvVolume(appContext);
+            releaseGuard();
+        };
+        main.postDelayed(watchdog, WATCHDOG_MS);
 
         new Thread(() -> {
             SonySession.Result result = null;
@@ -227,57 +255,42 @@ public class ToggleTransparencyActivity extends AppCompatActivity {
                 Log.e(TAG, "Sony toggle failed", e);
             }
             final SonySession.Result finalResult = result;
-            runOnUiThread(() -> finishWithResult(finalResult));
+            main.post(() -> {
+                main.removeCallbacks(watchdog);
+                if (!completed.compareAndSet(false, true)) {
+                    return;
+                }
+                if (finalResult != null && finalResult.ok) {
+                    SonySession.Mode mode = finalResult.mode != null ? finalResult.mode : SonySession.Mode.UNKNOWN;
+                    DevicePrefs.setLastAncMode(appContext, mode.name());
+                    Toast.makeText(appContext, getModeToast(mode), Toast.LENGTH_SHORT).show();
+                } else {
+                    String error = (finalResult != null && finalResult.error != null)
+                            ? finalResult.error
+                            : appContext.getString(R.string.noise_control_failed);
+                    Toast.makeText(appContext, error, Toast.LENGTH_LONG).show();
+                }
+                restoreTvVolume(appContext);
+                releaseGuard();
+            });
         }, "toggle-transparency").start();
     }
 
-    private void finishWithResult(SonySession.Result result) {
-        if (isFinished) return;
-
-        if (result != null && result.ok) {
-            SonySession.Mode mode = result.mode != null ? result.mode : SonySession.Mode.UNKNOWN;
-            DevicePrefs.setLastAncMode(this, mode.name());
-            Toast.makeText(this, getModeToast(mode), Toast.LENGTH_SHORT).show();
-        } else {
-            String error = (result != null && result.error != null)
-                    ? result.error
-                    : getString(R.string.noise_control_failed);
-            Toast.makeText(this, error, Toast.LENGTH_LONG).show();
-        }
-
-        finishAndCleanUp();
-    }
-
-    private int getModeToast(SonySession.Mode mode) {
+    private static int getModeToast(SonySession.Mode mode) {
         if (mode == SonySession.Mode.NC) return R.string.noise_control_toast_nc;
         if (mode == SonySession.Mode.AMBIENT) return R.string.noise_control_toast_ambient;
         if (mode == SonySession.Mode.OFF) return R.string.noise_control_toast_off;
         return R.string.noise_control_toast_updated;
     }
 
-    private void onWatchdog() {
-        if (isFinished) return;
-        Toast.makeText(this, R.string.noise_control_timeout, Toast.LENGTH_SHORT).show();
-        finishAndCleanUp();
-    }
-
-    private synchronized void finishAndCleanUp() {
-        if (isFinished) return;
-        isFinished = true;
-        restoreTvVolume();
-        mainHandler.removeCallbacksAndMessages(null);
-        releaseGuard();
-        finish();
-    }
-
     /**
      * Android TV handles the remote mute key below the app layer, so no app can stop that
      * mute. Undoing it as soon as we run is the closest we can get.
      */
-    private void restoreTvVolume() {
-        sLastRunAt = SystemClock.elapsedRealtime();
+    static void restoreTvVolume(Context context) {
+        markRanRecently();
         try {
-            AudioManager audioManager = (AudioManager) getSystemService(AUDIO_SERVICE);
+            AudioManager audioManager = (AudioManager) context.getSystemService(Context.AUDIO_SERVICE);
             if (audioManager != null && audioManager.isStreamMute(AudioManager.STREAM_MUSIC)) {
                 audioManager.adjustStreamVolume(AudioManager.STREAM_MUSIC,
                         AudioManager.ADJUST_UNMUTE, 0);
@@ -285,12 +298,5 @@ public class ToggleTransparencyActivity extends AppCompatActivity {
         } catch (Exception e) {
             Log.w(TAG, "could not restore TV volume", e);
         }
-    }
-
-    @Override
-    protected void onDestroy() {
-        super.onDestroy();
-        mainHandler.removeCallbacksAndMessages(null);
-        releaseGuard();
     }
 }

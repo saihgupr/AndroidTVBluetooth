@@ -1,5 +1,24 @@
 # Changelog
 
+## 1.3.4
+
+### Fixed
+
+- Toggling transparency with a remapped button no longer pauses the playing app or blanks
+  the picture for a second (Pluto TV and similar). `ToggleTransparencyActivity` used to stay
+  on screen while the Bluetooth toggle ran, so the player behind it paused. It now closes
+  straight away and finishes the toggle in the background.
+- The `ACTION_ANC` broadcast now falls back to the most recently used Sony headset when no
+  device is named and no default is set, matching the activity path, and it marks the press
+  so the mute watcher does not toggle a second time. It also shows a toast on success or
+  failure instead of failing silently (the old broadcast found no device and gave up quietly
+  when no default was set).
+
+### Notes
+
+- In tvQuickActions, the broadcast command in the README (`am broadcast ... ACTION_ANC`)
+  avoids opening a screen at all and is the smoothest option while video is playing.
+
 ## 1.3.3
 
 ### Fixed

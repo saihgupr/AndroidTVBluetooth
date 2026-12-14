@@ -10,7 +10,10 @@ import android.content.Intent;
 import android.content.pm.PackageManager;
 import android.media.AudioManager;
 import android.os.Build;
+import android.os.Handler;
+import android.os.Looper;
 import android.util.Log;
+import android.widget.Toast;
 import androidx.core.content.ContextCompat;
 import com.saihgupr.btcontrol.sony.SonyController;
 import com.saihgupr.btcontrol.sony.SonySession;
@@ -127,6 +130,7 @@ public class BluetoothControlReceiver extends BroadcastReceiver {
                 BluetoothDevice device = resolveAncDevice(context, adapter, rawAddress, name);
                 if (device == null) {
                     Log.e(TAG, "ANC: no target device found");
+                    showToast(context, R.string.noise_control_no_device, Toast.LENGTH_LONG);
                     return;
                 }
 
@@ -139,14 +143,20 @@ public class BluetoothControlReceiver extends BroadcastReceiver {
                 }
 
                 if (result != null && result.ok) {
-                    String applied = result.mode != null ? result.mode.name() : SonySession.Mode.UNKNOWN.name();
-                    DevicePrefs.setLastAncMode(context, applied);
-                    Log.i(TAG, "ANC: mode is now " + applied);
+                    SonySession.Mode appliedMode = result.mode != null ? result.mode : SonySession.Mode.UNKNOWN;
+                    DevicePrefs.setLastAncMode(context, appliedMode.name());
+                    Log.i(TAG, "ANC: mode is now " + appliedMode);
+                    showToast(context, getModeToast(appliedMode), Toast.LENGTH_SHORT);
                 } else {
                     Log.e(TAG, "ANC failed: " + (result != null ? result.error : "no result"));
+                    String error = (result != null && result.error != null)
+                            ? result.error
+                            : context.getString(R.string.noise_control_failed);
+                    showToast(context, error, Toast.LENGTH_LONG);
                 }
             } catch (Exception e) {
                 Log.e(TAG, "ANC failed", e);
+                showToast(context, R.string.noise_control_failed, Toast.LENGTH_LONG);
             } finally {
                 restoreTvVolume(context);
                 pendingResult.finish();
@@ -154,7 +164,28 @@ public class BluetoothControlReceiver extends BroadcastReceiver {
         }, "anc-broadcast").start();
     }
 
+    // A broadcast is silent by nature; a toast makes a failed toggle visible,
+    // like the activity path. Text toasts show over other apps without pausing them.
+    private void showToast(Context context, int messageRes, int length) {
+        showToast(context, context.getString(messageRes), length);
+    }
+
+    private void showToast(Context context, String message, int length) {
+        new Handler(Looper.getMainLooper()).post(() ->
+                Toast.makeText(context, message, length).show());
+    }
+
+    private static int getModeToast(SonySession.Mode mode) {
+        if (mode == SonySession.Mode.NC) return R.string.noise_control_toast_nc;
+        if (mode == SonySession.Mode.AMBIENT) return R.string.noise_control_toast_ambient;
+        if (mode == SonySession.Mode.OFF) return R.string.noise_control_toast_off;
+        return R.string.noise_control_toast_updated;
+    }
+
     private void restoreTvVolume(Context context) {
+        // Same quiet signal the activity path sets, so the mute watcher does not
+        // treat this broadcast's press as a second gesture and toggle again.
+        ToggleTransparencyActivity.markRanRecently();
         try {
             AudioManager audioManager = (AudioManager) context.getSystemService(Context.AUDIO_SERVICE);
             if (audioManager != null && audioManager.isStreamMute(AudioManager.STREAM_MUSIC)) {
@@ -204,6 +235,7 @@ public class BluetoothControlReceiver extends BroadcastReceiver {
             }
         }
 
-        return null;
+        // No explicit target and no default: same fallback the activity path uses.
+        return SonyController.resolveSonyDevice(context);
     }
 }

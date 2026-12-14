@@ -62,11 +62,20 @@ installed on the headset.
   **Settings → Remotes & Accessories → your remote → Set up remote buttons →
   Volume control → Chromecast**. If it is set to the TV, Android never sees the press.
 
-- **Button Mapper / tvQuickActions (other devices):** map any button to **Toggle
-  Transparency** (`com.saihgupr.btcontrol/.ToggleTransparencyActivity`). It flips the mode
-  and closes without opening the UI. If the button was mute, it puts the TV volume back on
-  the way out. The mute itself cannot be blocked because Android handles that key below the
-  app layer.
+- **Button Mapper / tvQuickActions (other devices):** in tvQuickActions, use an **ADB
+  command** instead of the activity:
+  ```bash
+  am broadcast -a com.saihgupr.btcontrol.ACTION_ANC \
+    -n com.saihgupr.btcontrol/.BluetoothControlReceiver \
+    -e mode toggle
+  ```
+  A broadcast never opens a screen, so the playing app does not pause or go black while
+  the toggle runs. (An activity stays in front for a moment, and players like Pluto TV
+  pause behind it.) Mapping the **Toggle Transparency** activity
+  (`com.saihgupr.btcontrol/.ToggleTransparencyActivity`, e.g. a Button Mapper app
+  shortcut) also works: it now closes straight away and finishes the toggle in the
+  background. If the button was mute, it puts the TV volume back on the way out. The mute
+  itself cannot be blocked because Android handles that key below the app layer.
 - **ADB / automation:**
   ```bash
   adb shell am broadcast -a com.saihgupr.btcontrol.ACTION_ANC \
